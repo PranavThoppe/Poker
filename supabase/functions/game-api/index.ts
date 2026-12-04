@@ -28,6 +28,33 @@ const member = (room: any, id: string) => Array.isArray(room.public_state?.playe
 async function ip(req: Request) { const raw = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "missing"; const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${salt}:${raw}`)); return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, "0")).join(""); }
 function initial(id: string, player: string, name: string, avatar: number): JsonObject { return { gameID: id, hostID: player, gameMode: "classicPoker", phase: { waiting: {} }, stateVersion: 0, startingStack: 500, smallBlind: 5, players: [{ id: player, name, stack: 500, isReady: false, isDealer: false, isEliminated: false, isSittingOut: false, currentBet: 0, avatarIndex: avatar, isBot: false }], board: [null, null, null, null, null], pot: 0, bettingRound: { preFlop: {} }, activePlayerID: null, heroHoleCards: [], endStats: [], holeCardsByPlayer: {}, remainingDeck: [], handStats: {}, streetBetLevel: 0, lastRaiseSize: 10, actedThisStreet: [], callAmount: 0, raiseAmount: 0, completedHandCount: 0, manualFinishTieAttempts: 0 }; }
 
+// Fanout is best-effort: it must never delay or fail an already committed game
+// command. AWS rejects stale snapshots by version on the client.
+async function notifyRealtime(roomID: string, state: JsonObject, privateState: JsonObject | null, deadlineAt: string | null, version: number) {
+  const endpoint = Deno.env.get("REALTIME_FANOUT_URL"), secret = Deno.env.get("REALTIME_FANOUT_SECRET");
+  if (!endpoint || !secret) return;
+  const players = Array.isArray(state.players) ? state.players as JsonObject[] : [];
+  const updates = players.flatMap(player => typeof player.id === "string" ? [{
+    playerID: player.id,
+    serverVersion: version,
+    deadlineAt,
+    state: viewerState(state, privateState, player.id),
+  }] : []);
+  const body = JSON.stringify({ roomID, updates });
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${timestamp}.${body}`)));
+  const signature = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+  const response = await fetch(endpoint, { method: "POST", headers: { "content-type": "application/json", "x-poker-timestamp": timestamp, "x-poker-signature": signature }, body });
+  if (!response.ok) throw new Error(`realtime_fanout_${response.status}`);
+}
+function scheduleRealtime(roomID: string, state: JsonObject, privateState: JsonObject | null, deadlineAt: string | null, version: number) {
+  const work = notifyRealtime(roomID, state, privateState, deadlineAt, version).catch(error => console.warn("realtime fanout failed", String(error)));
+  // Supabase EdgeRuntime.waitUntil keeps the isolate alive without delaying the
+  // client response. Local function tests may not expose EdgeRuntime.
+  if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(work);
+}
+
 // `ctx` is supplied by @supabase/server; keeping it structural avoids coupling
 // this Function to a private package-exported context type.
 export default { fetch: withSupabase({ auth: ["publishable", "secret"] }, async (req: Request, ctx: any) => {
@@ -97,7 +124,10 @@ export default { fetch: withSupabase({ auth: ["publishable", "secret"] }, async 
           p_response: receipt
         });
         if (e) throw new ApiError("join_commit_failed", 500);
-        if (data?.ok) return json(data);
+        if (data?.ok) {
+          scheduleRealtime(roomID, state, room.private_state ?? { remainingDeck: [], holeCardsByPlayer: {} }, room.deadline_at, Number(data.serverVersion ?? state.stateVersion));
+          return json(data);
+        }
         const code = data?.error?.code;
         if (code === "stale_state" && attempt < maxJoinAttempts) continue;
         throw new ApiError(code ?? "join_commit_rejected", code === "stale_state" ? 409 : 400);
@@ -130,6 +160,7 @@ export default { fetch: withSupabase({ auth: ["publishable", "secret"] }, async 
         const { data: automatic, error: automaticError } = await ctx.supabaseAdmin.rpc("commit_game_transition", { p_room_id: body.roomID, p_actor_device_id: body.playerID, p_action_id: crypto.randomUUID(), p_expected_version: room.server_version, p_public_state: expired.publicState, p_private_state: expired.privateState, p_deadline_at: expired.deadlineAt, p_response: automaticReceipt });
         if (rebase && !automaticError && !automatic?.ok && automatic?.error?.code === "stale_state" && attempt < maxRebaseAttempts) { room = await loadRoom(); continue; }
         if (automaticError || !automatic?.ok) throw new ApiError("deadline_commit_failed", 500);
+        scheduleRealtime(roomID, expired.publicState, expired.privateState, expired.deadlineAt, Number(expired.publicState.stateVersion));
         if (body.operation === "room-state") return json(automatic);
         // A rebased command continues against the post-timeout room; its phase
         // and hand checks below decide whether it is still applicable.
@@ -160,7 +191,10 @@ export default { fetch: withSupabase({ auth: ["publishable", "secret"] }, async 
       // rebased commands commit against the version they were just applied to.
       const { data, error: e } = await ctx.supabaseAdmin.rpc("commit_game_transition", { p_room_id: body.roomID, p_actor_device_id: body.playerID, p_action_id: body.actionID, p_expected_version: room.server_version, p_public_state: t.publicState, p_private_state: t.privateState, p_deadline_at: t.deadlineAt, p_response: receipt });
       if (e) throw new ApiError("commit_failed", 500);
-      if (data?.ok) return json(data);
+      if (data?.ok) {
+        scheduleRealtime(roomID, t.publicState, t.privateState, t.deadlineAt, Number(t.publicState.stateVersion));
+        return json(data);
+      }
       const code = data?.error?.code;
       // Another write landed between our read and the commit. Reload and re-apply.
       if (body.command.kind === "startGame" && code === "stale_state") {

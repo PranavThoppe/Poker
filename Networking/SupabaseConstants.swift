@@ -8,3 +8,8 @@ enum SupabaseConstants {
     /// `sb_publishable_…` keys; legacy JWT-shaped anon keys are rejected.
     static let anonKey = "sb_publishable_saZNPJbREI6CIt_mv7t7Lg_W3-Y3db_"
 }
+
+/// Set this to the `WebSocketUrl` output from `aws/realtime` after deployment.
+enum RealtimeConstants {
+    static let webSocketURL = "wss://n9mnsudd13.execute-api.us-east-2.amazonaws.com/prod"
+}
